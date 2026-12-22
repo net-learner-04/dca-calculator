@@ -2,7 +2,33 @@
 
 토스증권 현재가를 기준으로 종목별 1회 투자금과 매수 가능 수량을 계산하는 개인용 텔레그램 봇입니다. 실제 주문은 실행하지 않습니다.
 
-## 설치와 실행
+## Linux 서비스 등록
+
+systemd를 사용하는 Linux에서 Python 3.9 이상과 `venv`를 준비합니다. 같은 봇을 터미널이나 tmux에서 이미 실행 중이라면 먼저 종료하세요. 프로젝트 소유자 계정으로 프로젝트 폴더에서 실행합니다.
+
+```bash
+sudo ./setup.sh
+```
+
+스크립트가 `.venv`에 패키지를 설치하고 아래 네 값을 순서대로 입력받아 프로젝트 폴더에 `.env`를 만듭니다. 시크릿과 봇 토큰은 화면에 표시되지 않습니다.
+
+1. `TOSS_CLIENT_ID` — 토스증권 클라이언트 ID
+2. `TOSS_CLIENT_SECRET` — 토스증권 클라이언트 시크릿
+3. `TELEGRAM_BOT_TOKEN` — BotFather에서 받은 봇 토큰
+4. `TELEGRAM_OWNER_ID` — 본인의 텔레그램 숫자 ID
+
+입력을 마치면 `dca-calculator.service`가 프로젝트 소유자 권한으로 실행되고 재부팅 후에도 자동으로 시작됩니다. 일반 사용자 소유의 프로젝트에서 설치하는 것을 권장합니다. 서비스가 이 폴더를 직접 사용하므로 설치 후에도 폴더를 유지하세요.
+
+코드 업데이트나 인증 정보 변경 후 같은 위치에서 `sudo ./setup.sh`를 다시 실행하면 됩니다. 기존 값은 Enter로 유지할 수 있습니다. `.env`는 소유자만 읽고 쓸 수 있도록 저장되며 기존 `config.json`은 유지됩니다.
+
+| 작업 | 명령어 |
+| --- | --- |
+| 상태 확인 | `sudo systemctl status dca-calculator` |
+| 실시간 로그 확인 | `sudo journalctl -u dca-calculator -f` |
+| 재시작 | `sudo systemctl restart dca-calculator` |
+| 중지 및 자동 시작 해제 | `sudo systemctl disable --now dca-calculator` |
+
+## 직접 실행
 
 프로젝트 폴더에서 필요한 패키지를 설치합니다.
 
@@ -71,6 +97,7 @@ python3 main.py
 
 | 파일 | 역할 |
 | --- | --- |
+| `setup.sh` | 가상환경 설치, 인증 정보 입력 및 systemd 서비스 등록 |
 | `main.py` | 초기 설정 생성 및 봇 실행 |
 | `config.py` | 환경 변수와 로컬 설정 파일 관리 |
 | `toss.py` | 토큰 재사용, 종목명과 현재가, 환율 조회 |
