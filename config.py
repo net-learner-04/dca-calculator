@@ -1,64 +1,43 @@
-from dotenv import load_dotenv
+import json
+import os
 from pathlib import Path
-import json, requests, os
+from tempfile import NamedTemporaryFile
 
-load_dotenv(Path(__file__).parent / ".env")
+from dotenv import load_dotenv
 
-# 생성되는 .json 파일명
-CONFIG = Path(__file__).parent / "config.json"
+CONFIG = Path(__file__).with_name("config.json")
+load_dotenv(CONFIG.with_name(".env"))
 
-# 토스 증권 API Keys
-TOSS_CLIENT_ID = os.environ.get("TOSS_CLIENT_ID", None)
-TOSS_CLIENT_SECRET = os.environ.get("TOSS_CLIENT_SECRET", None)
-
-# 토스 증권 Open API 기본 도메인
-BASE_URL = "https://openapi.tossinvest.com"
+TOSS_CLIENT_ID = os.getenv("TOSS_CLIENT_ID")
+TOSS_CLIENT_SECRET = os.getenv("TOSS_CLIENT_SECRET")
 
 
 def create_default_json() -> None:
-    # 기본적으로 생성되는 .json 파일 형식
-    data = {
-        "budget": 0,
-        # daily / weekly / monthly 중 하나
-        "period": "",
-        "portfolio": [
-            {"name": "", "code": "", "ratio": 0},
-            {"name": "", "code": "", "ratio": 0},
-        ]
-    }
-   
-    with open(CONFIG, mode="w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-        
+    if not CONFIG.exists():
+        save_config({"budget": 0, "period": "", "portfolio": []})
+
 
 def load_config() -> dict:
-    with open(CONFIG, "r", encoding="utf-8") as file:
+    with CONFIG.open(encoding="utf-8") as file:
         data = json.load(file)
 
+    # 이전 설정의 빈 종목을 걸러내고 영문 코드를 시세 응답과 같은 대문자로 맞춘다.
+    data["portfolio"] = [
+        {**stock, "code": stock["code"].upper()}
+        for stock in data["portfolio"] if stock["code"]
+    ]
     return data
 
 
 def save_config(data: dict) -> None:
-    with open(CONFIG, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-
-
-def get_access_token() -> str:
-    if not TOSS_CLIENT_ID or not TOSS_CLIENT_SECRET:
-        raise ValueError("TOSS_CLIENT_ID 또는 TOSS_CLIENT_SECRET이 설정되지 않았습니다.")
-
-    url = f"{BASE_URL}/oauth2/token"
-    payload = {"grant_type": "client_credentials"}
-    auth = (TOSS_CLIENT_ID, TOSS_CLIENT_SECRET)
-
-    response = requests.post(url, data=payload, auth=auth, timeout=10)
-
-    if response.status_code == 200:
-        token = response.json().get("access_token")
-
-        if not token:
-            raise RuntimeError("access_token이 없습니다.")
-
-        return token
-    else:
-        raise Exception(f"토큰 발급 실패: {response.text}")
+    # 쓰기 도중 오류가 나더라도 기존 설정이 손상되지 않게 한다.
+    file = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CONFIG.parent, prefix="config.json.", delete=False
+    )
+    temp = Path(file.name)
+    try:
+        with file:
+            json.dump(data, file, indent=4, ensure_ascii=False, allow_nan=False)
+        temp.replace(CONFIG)
+    finally:
+        temp.unlink(missing_ok=True)
