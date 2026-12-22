@@ -63,12 +63,26 @@ if [[ -e $unit ]]; then
 fi
 
 printf '가상환경 준비 중 (%s)\n' "$owner"
+system_python=$(type -P python3)
+py_version=$("$system_python" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 if [[ ! -x $python ]]; then
-    "${as_owner[@]}" python3 -I -m venv .venv || fail "Python 3의 venv 패키지를 확인해 주세요."
+    "${as_owner[@]}" "$system_python" -I -m venv .venv || fail "Python 3의 venv 패키지를 확인해 주세요."
 fi
-"${as_owner[@]}" "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
-    fail "Python 3.9 이상이 필요합니다."
+"${as_owner[@]}" "$python" -I -c '
+import sys
+if sys.version_info < (3, 9):
+    sys.exit("Python 3.9 이상이 필요합니다.")
+if "%d.%d" % sys.version_info[:2] != sys.argv[1]:
+    sys.exit("기존 .venv와 시스템 Python 버전이 다릅니다. .venv를 백업하고 다시 설치해 주세요.")
+' "$py_version"
 "${as_owner[@]}" "$python" -I -m pip install --disable-pip-version-check -r requirement.txt
+
+# systemd가 홈 폴더의 실행 파일을 직접 열지 않도록 시스템 Python으로 시작한다.
+# 패키지 검색 경로는 WorkingDirectory 기준이며 배포판별 lib와 lib64를 모두 지원한다.
+packages=".venv/lib/python$py_version/site-packages:.venv/lib64/python$py_version/site-packages"
+"${as_owner[@]}" env PYTHONPATH="$packages" "$system_python" -S -c \
+    'import dotenv, requests, telegram.ext; from zoneinfo import ZoneInfo; ZoneInfo("Asia/Seoul")' ||
+    fail "서비스 계정에서 Python 패키지를 불러올 수 없습니다."
 
 # 실제 봇과 같은 dotenv 파서를 사용한다. 인증 값은 셸 명령행에 전달하지 않는다.
 "${as_owner[@]}" "$python" -I -c "$(cat <<'PY'
@@ -80,13 +94,8 @@ import sys
 import warnings
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from zoneinfo import ZoneInfo
-
-import requests
-import telegram.ext
 from dotenv import dotenv_values, set_key
 
-ZoneInfo("Asia/Seoul")
 if not os.access(".", os.W_OK):
     sys.exit("프로젝트 폴더에 설정을 저장할 수 없습니다.")
 config = Path("config.json")
@@ -156,10 +165,11 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 User=$uid
 WorkingDirectory=$project
-ExecStart="$python" -u main.py
+Environment="PYTHONPATH=$packages"
+ExecStart="$system_python" -S -u main.py
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -175,7 +185,8 @@ EOF
 install -m 0644 "$tmp" "$unit"
 systemctl daemon-reload
 systemctl enable "$service"
-systemctl restart "$service"
+systemctl restart "$service" ||
+    fail "실행 실패. sudo journalctl -u $service -n 20 --no-pager -l 명령어로 확인해 주세요."
 sleep 2
 systemctl is-active --quiet "$service" || fail "시작 실패. journalctl -u $service -n 50 명령어로 로그를 확인해 주세요."
 printf '등록 및 시작 완료. 재부팅 후에도 자동 실행됩니다.\n'
