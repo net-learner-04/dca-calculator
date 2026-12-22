@@ -17,7 +17,9 @@ sudo ./setup.sh
 3. `TELEGRAM_BOT_TOKEN` — BotFather에서 받은 봇 토큰
 4. `TELEGRAM_OWNER_ID` — 본인의 텔레그램 숫자 ID
 
-입력을 마치면 `dca-calculator.service`가 프로젝트 소유자 권한으로 실행되고 재부팅 후에도 자동으로 시작됩니다. 일반 사용자 소유의 프로젝트에서 설치하는 것을 권장합니다. 서비스가 이 폴더를 직접 사용하므로 설치 후에도 폴더를 유지하세요.
+입력을 마치면 `dca-calculator.service`가 프로젝트 소유자 권한으로 실행되고 재부팅 후에도 자동으로 시작됩니다. 서비스는 시스템 Python으로 `main.py`를 실행하고 프로젝트의 `.venv`에서 패키지를 불러옵니다. 설치 후에도 프로젝트 폴더를 유지하세요.
+
+이전 버전에서 `.venv/bin/python` 실행 시 `203/EXEC`가 발생했다면 프로젝트 폴더에서 `git pull --ff-only` 후 `sudo ./setup.sh`를 다시 실행하세요. 새 서비스 설정은 스크립트를 다시 실행해야 적용됩니다.
 
 코드 업데이트나 인증 정보 변경 후 같은 위치에서 `sudo ./setup.sh`를 다시 실행하면 됩니다. 기존 값은 Enter로 유지할 수 있습니다. `.env`는 소유자만 읽고 쓸 수 있도록 저장되며 기존 `config.json`은 유지됩니다.
 
