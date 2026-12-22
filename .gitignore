@@ -38,6 +38,10 @@ Thumbs.db
 logs/
 *.db
 *.sqlite3
+# 로컬 테스트 파일
+test_*.py
+*_test.py
+tests/
 .pytest_cache/
 .coverage
 htmlcov/
