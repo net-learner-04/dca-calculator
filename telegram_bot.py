@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -8,7 +9,7 @@ from functools import wraps
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from telegram import BotCommand, BotCommandScopeChat, Update
+from telegram import BotCommand, BotCommandScopeChat, MessageEntity, Update
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -26,16 +27,36 @@ OWNER_ID = int(os.environ["TELEGRAM_OWNER_ID"])
 KST = ZoneInfo("Asia/Seoul")
 
 
+def headings(text: str) -> list[MessageEntity]:
+    # 각 문단의 첫 줄만 강조한다. 사용자 입력은 마크업 없이 원문 그대로 전송한다.
+    entities = []
+    for match in re.finditer(r"(?:\A|\n\n)([^\n]+)", text):
+        # 텔레그램의 위치 단위는 UTF-16이다. 종목명에 특수 문자가 있어도 위치를 맞춘다.
+        offset = len(text[:match.start(1)].encode("utf-16-le")) // 2
+        length = len(match[1].encode("utf-16-le")) // 2
+        entities.append(MessageEntity(MessageEntity.BOLD, offset, length))
+    return entities
+
+
 async def reply(message, text: str) -> None:
-    # 종목 수가 많은 경우에도 텔레그램 메시지 길이 제한을 넘지 않는다.
-    while len(text) > 4000:
-        end = text.rfind("\n", 0, 4000)
-        if end <= 0:
-            end = 4000
-        await message.reply_text(text[:end])
+    # 긴 결과는 종목 단위로 나누고, 한 문단 자체가 긴 경우에만 줄 단위로 나눈다.
+    while text:
+        # 짧은 시세 목록도 한 메시지에 제목이 너무 많이 몰리지 않게 한다.
+        paragraphs = text[:4001].split("\n\n", 80)
+        if len(paragraphs) > 80:
+            end = len("\n\n".join(paragraphs[:80]))
+        elif len(text) > 4000:
+            end = text.rfind("\n\n", 0, 4001)
+            if end <= 0:
+                end = text.rfind("\n", 0, 4001)
+            if end <= 0:
+                end = 4000
+        else:
+            end = len(text)
+        part = text[:end].rstrip("\n")
+        if part:
+            await message.reply_text(part, entities=headings(part))
         text = text[end:].lstrip("\n")
-    if text:
-        await message.reply_text(text)
 
 
 def owner_only(func):
@@ -46,20 +67,27 @@ def owner_only(func):
             return
         try:
             text = await func(context)
+        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+            logger.exception("설정 형식 확인 실패")
+            text = "config.json의 형식을 확인해 주세요."
         except (ValueError, toss.ApiError) as exc:
-            text = f"오류: {exc}"
-        except (OSError, KeyError, TypeError, ArithmeticError):
-            logger.exception("설정 처리 또는 계산 실패")
-            text = "설정을 처리하지 못했습니다. config.json과 실행 로그를 확인해 주세요."
+            # 사용법과 조회 실패 사유는 그대로 전달한다.
+            text = str(exc)
+        except OSError:
+            logger.exception("설정 파일 접근 실패")
+            text = "설정 파일에 접근할 수 없습니다.\nconfig.json의 위치와 권한을 확인해 주세요."
+        except ArithmeticError:
+            logger.exception("투자금 계산 실패")
+            text = "투자금을 계산할 수 없습니다.\n월 예산과 종목별 비율을 확인해 주세요."
         await reply(update.message, text)
 
     return wrapper
 
 
-def parse_number(text: str):
+def parse_number(text: str, hint: str):
     # 잘못된 쉼표 위치로 예산이 달라지는 것을 막는다.
     if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", text):
-        raise ValueError("숫자 형식이 올바르지 않습니다.")
+        raise ValueError(hint)
     value = Decimal(text.replace(",", ""))
     if value == value.to_integral_value():
         return int(value)
@@ -71,16 +99,17 @@ def parse_number(text: str):
 
 
 def parse_budget(args, command):
+    usage = f"사용법\n/{command} 500000"
     if len(args) != 1:
-        raise ValueError(f"사용법: /{command} 500000")
-    value = parse_number(args[0])
+        raise ValueError(usage)
+    value = parse_number(args[0], f"월 예산은 원 단위 숫자로 입력해 주세요.\n\n{usage}")
     if value <= 0:
         raise ValueError("월 예산은 0보다 커야 합니다.")
     return value
 
 
 def parse_ratio(text):
-    value = parse_number(text)
+    value = parse_number(text, "비율은 % 기호 없이 숫자만 입력해 주세요.\n예시  60 또는 12.5")
     if not 0 <= value <= 100:
         raise ValueError("종목 비율은 0부터 100 사이여야 합니다.")
     return value
@@ -90,12 +119,12 @@ def find_stock(stocks, code):
     for stock in stocks:
         if stock["code"] == code.upper():
             return stock
-    raise ValueError(f"포트폴리오에 {code} 종목이 없습니다.")
+    raise ValueError(f"등록되지 않은 종목 코드입니다. ({code})\n/show 명령어로 종목 코드를 확인해 주세요.")
 
 
 def save_portfolio(data, message):
     config.save_config(data)
-    return f"{message}\n\n{report.settings(data)}"
+    return report.settings(data, title=message)
 
 
 async def register_commands(application: Application) -> None:
@@ -112,11 +141,22 @@ async def register_commands(application: Application) -> None:
 @owner_only
 async def start(context):
     await register_commands(context.application)
-    lines = ["사용 가능한 명령어\n"]
-    for name, description, example, _ in COMMANDS:
-        usage = f"/{name} {example}" if example else f"/{name}"
-        lines.append(f"{usage} - {description}")
-    return "\n".join(lines)
+    sections = []
+    for title, commands in COMMAND_GROUPS.items():
+        lines = [title]
+        for name, description, example, _ in commands:
+            usage = f"/{name} {example}" if example else f"/{name}"
+            lines.append(f"{description}  {usage}")
+            if name == "period":
+                lines.append("매일 daily · 매주 weekly · 매월 monthly")
+        sections.append("\n".join(lines))
+    sections.append(
+        "입력 방법\n"
+        "항목은 공백으로 구분해 주세요.\n"
+        "비율은 % 없이 숫자만 입력합니다.\n"
+        "예시  /add 삼성전자 005930 50"
+    )
+    return "\n\n".join(sections)
 
 
 @owner_only
@@ -130,67 +170,70 @@ async def budget(context):
     data = config.load_config()
     data["budget"] = value
     config.save_config(data)
-    return f"월 예산을 {report.won(value)}으로 변경했습니다."
+    return f"월 예산 변경\n{report.won(value)}"
 
 
 @owner_only
 async def period(context):
     if len(context.args) != 1 or context.args[0].lower() not in PERIOD_LABEL:
-        raise ValueError("사용법: /period daily 또는 weekly 또는 monthly")
+        raise ValueError("사용법\n매일  /period daily\n매주  /period weekly\n매월  /period monthly")
     value = context.args[0].lower()
     data = config.load_config()
     data["period"] = value
     config.save_config(data)
-    return f"투자 주기를 {PERIOD_LABEL[value]}로 변경했습니다."
+    return f"투자 주기 변경\n{PERIOD_LABEL[value]}"
 
 
 @owner_only
 async def add(context):
     if len(context.args) < 2:
-        raise ValueError("사용법: /add 005930 50 또는 /add 삼성전자 005930 50")
+        raise ValueError(
+            "사용법\n/add 005930 50\n종목 코드와 비율은 공백으로 구분해 주세요.\n\n"
+            "이름을 직접 지정할 때\n/add 삼성전자 005930 50"
+        )
     *words, code, weight = context.args
     code = code.upper()
     weight = parse_ratio(weight)
     data = config.load_config()
     if any(stock["code"] == code for stock in data["portfolio"]):
-        raise ValueError(f"{code}는 이미 포트폴리오에 있습니다.")
+        raise ValueError(f"이미 등록된 종목입니다. ({code})\n비율 변경은 /ratio 명령어를 사용해 주세요.")
 
     # 별칭을 직접 입력한 경우에도 종목 코드가 유효한지 먼저 확인한다.
     name = await asyncio.to_thread(toss.stock_name, code)
     if words:
         name = " ".join(words)
     data["portfolio"].append({"name": name, "code": code, "ratio": weight})
-    return save_portfolio(data, f"{name} ({code}) 추가 완료")
+    return save_portfolio(data, f"종목 추가 · {name} ({code})")
 
 
 @owner_only
 async def remove(context):
     if len(context.args) != 1:
-        raise ValueError("사용법: /remove 005930")
+        raise ValueError("사용법\n/remove 005930")
     data = config.load_config()
     stock = find_stock(data["portfolio"], context.args[0])
     data["portfolio"].remove(stock)
-    return save_portfolio(data, f"{report.label(stock)} 삭제 완료")
+    return save_portfolio(data, f"종목 삭제 · {report.label(stock)}")
 
 
 @owner_only
 async def ratio(context):
     if len(context.args) != 2:
-        raise ValueError("사용법: /ratio 005930 60")
+        raise ValueError("사용법\n/ratio 005930 60")
     data = config.load_config()
     stock = find_stock(data["portfolio"], context.args[0])
     stock["ratio"] = parse_ratio(context.args[1])
-    return save_portfolio(data, f"{report.label(stock)} 비율 변경 완료")
+    return save_portfolio(data, f"비율 변경 · {stock['name']} {stock['ratio']}%")
 
 
 @owner_only
 async def rename(context):
     if len(context.args) < 2:
-        raise ValueError("사용법: /rename 005930 새 이름")
+        raise ValueError("사용법\n/rename 005930 새 이름")
     data = config.load_config()
     stock = find_stock(data["portfolio"], context.args[0])
     stock["name"] = " ".join(context.args[1:])
-    return save_portfolio(data, f"{report.label(stock)} 이름 변경 완료")
+    return save_portfolio(data, f"이름 변경 · {report.label(stock)}")
 
 
 @owner_only
@@ -206,16 +249,17 @@ async def reset(context):
     if not context.args:
         context.chat_data["pending_reset"] = (monotonic() + 60, stocks)
         return (
-            f"등록된 종목 {len(stocks)}개를 모두 삭제할까요? 월 예산과 투자 주기는 유지됩니다.\n"
-            "60초 안에 아래 명령어 중 하나를 보내 주세요.\n/reset 확인\n/reset 취소"
+            f"등록된 종목 {len(stocks)}개를 모두 삭제할까요?\n"
+            "월 예산과 투자 주기는 유지됩니다.\n\n"
+            "60초 안에 선택해 주세요.\n/reset 확인\n/reset 취소"
         )
     if context.args != ["확인"]:
-        raise ValueError("사용법: /reset, /reset 확인, /reset 취소")
+        raise ValueError("사용법\n/reset\n/reset 확인\n/reset 취소")
     if not pending or monotonic() >= pending[0] or pending[1] != stocks:
-        return "유효한 초기화 요청이 없습니다. /reset 명령어로 다시 요청해 주세요."
+        return "유효한 초기화 요청이 없습니다.\n/reset 명령어로 다시 요청해 주세요."
     data["portfolio"] = []
     config.save_config(data)
-    return "종목을 모두 삭제했습니다. 월 예산과 투자 주기는 유지했습니다."
+    return "종목을 모두 삭제했습니다.\n월 예산과 투자 주기는 유지했습니다."
 
 
 async def fetch_prices(data):
@@ -257,20 +301,29 @@ async def preview(context):
 
 
 # 명령어 목록, /start 사용 예시, 실제 처리 함수를 한 곳에서 관리한다.
-COMMANDS = (
-    ("invest", "이번 달 1회 매수 수량과 예상 잔액 계산", "", invest),
-    ("price", "등록한 종목의 현재가 조회", "", price),
-    ("preview", "월 예산을 임시로 바꿔 계산", "2000000", preview),
-    ("show", "현재 예산과 포트폴리오 확인", "", show),
-    ("budget", "월 투자 예산 변경", "500000", budget),
-    ("period", "투자 주기 변경 (daily / weekly / monthly)", "weekly", period),
-    ("add", "종목 추가 (이름 생략 가능, 코드, 비율)", "005930 50", add),
-    ("remove", "종목 삭제 (코드)", "005930", remove),
-    ("ratio", "종목 비율 변경 (코드 비율)", "005930 60", ratio),
-    ("rename", "종목 이름 변경 (코드 새 이름)", "005930 삼성전자", rename),
-    ("reset", "확인 후 등록한 종목 전체 삭제", "", reset),
-    ("start", "명령어 목록과 사용 예시 보기", "", start),
-)
+COMMAND_GROUPS = {
+    "조회와 계산": (
+        ("invest", "매수 수량과 잔액 계산", "", invest),
+        ("price", "종목별 현재가", "", price),
+        ("preview", "예산 미리보기", "2000000", preview),
+        ("show", "현재 설정", "", show),
+    ),
+    "투자 설정": (
+        ("budget", "월 예산 변경", "500000", budget),
+        ("period", "투자 주기 변경", "weekly", period),
+    ),
+    "종목 관리": (
+        ("add", "종목 추가", "005930 50", add),
+        ("ratio", "비율 변경", "005930 60", ratio),
+        ("rename", "이름 변경", "005930 삼성전자", rename),
+        ("remove", "종목 삭제", "005930", remove),
+        ("reset", "확인 후 전체 종목 삭제", "", reset),
+    ),
+    "도움말": (
+        ("start", "명령어와 입력 예시", "", start),
+    ),
+}
+COMMANDS = tuple(command for group in COMMAND_GROUPS.values() for command in group)
 
 
 def run_bot():
