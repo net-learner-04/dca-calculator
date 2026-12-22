@@ -1,146 +1,68 @@
+"""투자 횟수와 예산, 매수 수량을 외부 API 호출 없이 계산한다."""
+
 import calendar
-import math
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from typing import NamedTuple
 
-import requests
-
-import config
+PERIOD_LABEL = {"daily": "매일", "weekly": "매주", "monthly": "매월"}
 
 
-def get_weekly_count(year: int, month: int) -> int:
-    weeks = calendar.monthcalendar(year, month)
-    # 월요일을 기준으로 해당 월의 주간 투자 횟수 계산
-    target_weekday = calendar.MONDAY
-
-    return sum(
-        1 for week in weeks
-        if week[target_weekday] != 0
-    )
+class Purchase(NamedTuple):
+    shares: int
+    cost: Decimal
+    balance: Decimal
+    shortage: Decimal
 
 
-def get_daily_count(year: int, month: int) -> int:
-    _, total = calendar.monthrange(year, month)
-
-    # 예산 배분 기준이므로 휴장일과 관계없이 월~금을 모두 센다.
-    return sum(
-        1 for day in range(1, total + 1)
-        if calendar.weekday(year, month, day) < 5
-    )
-
-
-def monthly_allocation_amount(data: dict) -> list[Decimal]:
-    budget = data["budget"]
-    portfolio = data["portfolio"]
-
-    if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0:
-        raise ValueError("투자 예산은 0보다 큰 숫자여야 합니다.")
-
-    if not isinstance(portfolio, list) or len(portfolio) == 0:
-        raise ValueError("포트폴리오에 종목을 하나 이상 등록해야 합니다.")
-
-    # 실수 연산 오차로 한 주 가격에 딱 맞는 예산이 부족해지지 않도록 한다.
-    budget = Decimal(str(budget))
-    ratio_total = Decimal(0)
-    results = []
-
-    for stock in portfolio:
-        ratio = stock["ratio"]
-        if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 0:
-            raise ValueError("종목 비율은 0 이상의 숫자여야 합니다.")
-
-        ratio = Decimal(str(ratio))
-        ratio_total += ratio
-        results.append(budget * ratio / 100)
-
-    if abs(ratio_total - 100) > Decimal("0.000001"):
-        raise ValueError("종목별 비율의 합계는 100이어야 합니다.")
-
-    return results
-
-
-def investment_amount(data: dict, year: int, month: int) -> list[Decimal]:
-    if not isinstance(year, int) or isinstance(year, bool) or year < 1:
+def investment_count(period: str, year: int, month: int) -> int:
+    if type(year) is not int or year < 1:
         raise ValueError("연도는 1 이상의 정수여야 합니다.")
-
-    if not isinstance(month, int) or isinstance(month, bool) or not 1 <= month <= 12:
+    if type(month) is not int or not 1 <= month <= 12:
         raise ValueError("월은 1부터 12 사이의 정수여야 합니다.")
 
-    count = data["period"]
-    amount = monthly_allocation_amount(data)
+    if period == "monthly":
+        return 1
+    if period not in PERIOD_LABEL:
+        raise ValueError("/period 명령어로 투자 주기를 설정해 주세요.")
 
-    number_of_investments = 0
-
-    if count == "daily":
-        number_of_investments = get_daily_count(year, month)
-    elif count == "weekly":
-        number_of_investments = get_weekly_count(year, month)
-    elif count == "monthly":
-        number_of_investments = 1
-    else:
-        raise ValueError("투자 주기는 daily, weekly, monthly 중 하나여야 합니다.")
-
-    if number_of_investments <= 0:
-        raise ValueError("투자 횟수가 0 이하입니다.")
-
-    return [allocation / number_of_investments for allocation in amount]
+    # 휴장일은 따로 빼지 않는다. 매주는 월요일, 매일은 월~금을 센다.
+    last_weekday = calendar.MONDAY if period == "weekly" else calendar.FRIDAY
+    return sum(
+        weekday <= last_weekday
+        for day, weekday in calendar.Calendar().itermonthdays2(year, month)
+        if day
+    )
 
 
-def get_current_price(token: str, codes: list) -> dict:
-    if not token:
-        raise ValueError("API 액세스 토큰이 없습니다.")
-
-    if not isinstance(codes, list) or len(codes) == 0:
-        raise ValueError("종목 코드가 올바르지 않습니다.")
-
-    url = f"{config.BASE_URL}/api/v1/prices"
-    params = {"symbols": ",".join(codes)}
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-
-    try:
-        response = requests.get(url, headers=headers, params=params, timeout=10)
-
-        if response.status_code != 200:
-            raise RuntimeError(f"시세 조회 요청 실패: {response.status_code} {response.text}")
-
-        data = response.json(parse_float=Decimal)
-
-    except requests.RequestException as e:
-        raise RuntimeError(f"시세 조회 요청 실패: {e}") from e
-    except ValueError as e:
-        raise RuntimeError("API 응답이 올바른 JSON 형식이 아닙니다.") from e
-
-    return data
+def ratios_of(portfolio: list) -> list[Decimal]:
+    return [Decimal(str(stock["ratio"])) for stock in portfolio]
 
 
-def available_purchase(portfolio: list, amounts: list[Decimal]) -> list[int]:
-    # 이미 계산한 1회 투자금을 사용한다.
-    if len(portfolio) != len(amounts):
-        raise ValueError("종목 수와 투자 금액 수가 일치하지 않습니다.")
+def valid_total(total: Decimal) -> bool:
+    return abs(total - 100) <= Decimal("0.000001")
 
-    token = config.get_access_token()
-    codes = [stock["code"] for stock in portfolio]
-    price_data = get_current_price(token, codes)
 
-    # 시세 응답의 순서가 포트폴리오와 달라도 종목 코드로 연결한다.
-    prices = {item["symbol"]: item["lastPrice"] for item in price_data["result"]}
-    results = []
+def allocate(data: dict, count: int) -> list[Decimal]:
+    budget = Decimal(str(data["budget"]))
+    if not budget.is_finite() or budget <= 0:
+        raise ValueError("/budget 명령어로 월 예산을 설정해 주세요.")
+    portfolio = data["portfolio"]
+    if not portfolio:
+        raise ValueError("먼저 /add 명령어로 종목을 추가해 주세요.")
 
-    for code, amount in zip(codes, amounts):
-        if code not in prices:
-            raise ValueError(f"{code}의 시세를 조회할 수 없습니다.")
+    ratios = ratios_of(portfolio)
+    if any(not ratio.is_finite() or not 0 <= ratio <= 100 for ratio in ratios):
+        raise ValueError("종목별 비율은 0부터 100 사이여야 합니다.")
+    total = sum(ratios)
+    if not valid_total(total):
+        raise ValueError(f"비율 합계가 {total}%입니다. 100%로 맞춰 주세요.")
 
-        try:
-            price = Decimal(str(prices[code]))
-        except InvalidOperation as e:
-            raise ValueError(f"{code}의 주가 데이터가 올바르지 않습니다.") from e
+    # 입력 오차 허용 범위 안에서도 총배정액이 1회 예산을 넘지 않도록 한다.
+    return [budget * ratio / (total * count) for ratio in ratios]
 
-        if not price.is_finite() or price <= 0:
-            raise ValueError(f"{code}의 주가 데이터가 올바르지 않습니다.")
 
-        # 현재가의 소수점은 유지하고 매수 수량만 정수로 내린다.
-        results.append(int(amount // price))
-
-    return results
+def purchase(amount: Decimal, price: Decimal) -> Purchase:
+    # 소수점은 최종 매수 수량에서만 버린다.
+    shares = int(amount // price)
+    cost = price * shares
+    return Purchase(shares, cost, amount - cost, max(price - amount, Decimal(0)))
