@@ -21,32 +21,33 @@ def quote_text(quote: Quote) -> str:
     return f"{value}원" if quote.currency == "KRW" else f"{value} USD"
 
 
-def settings(data: dict) -> str:
+def settings(data: dict, title: str = "현재 설정") -> str:
     stocks = data["portfolio"]
-    lines = [
-        "현재 설정",
-        f"월 예산 {won(data['budget'])}",
-        f"투자 주기 {PERIOD_LABEL.get(data['period'], '미설정')}",
-        "",
-    ]
+    summary = (
+        f"{title}\n"
+        f"월 예산 {won(data['budget'])}\n"
+        f"투자 주기 {PERIOD_LABEL.get(data['period'], '미설정')}"
+    )
     if not stocks:
-        lines.append("등록된 종목이 없습니다. /add 명령어로 추가해 주세요.")
-    else:
-        lines.extend(f"{label(stock)} · {stock['ratio']}%" for stock in stocks)
-        total = sum(ratios_of(stocks))
-        lines.append(f"\n비율 합계 {total}%")
-        if not valid_total(total):
-            lines.append("계산하려면 비율 합계를 100%로 맞춰 주세요.")
-    return "\n".join(lines)
+        return f"{summary}\n\n등록된 종목이 없습니다.\n종목 추가 예시\n/add 005930 50"
+
+    holdings = [f"포트폴리오 · {len(stocks)}종목"]
+    holdings.extend(f"{label(stock)} · {stock['ratio']}%" for stock in stocks)
+
+    total = sum(ratios_of(stocks))
+    footer = f"비율 합계 {total}%"
+    if not valid_total(total):
+        footer += "\n계산하려면 합계를 100%로 맞춰 주세요."
+    return "\n\n".join([summary, "\n".join(holdings), footer])
 
 
 def prices(stocks: list, quotes: dict) -> str:
-    lines = ["현재가"]
+    sections = [f"현재가 · {len(stocks)}종목"]
     for stock in stocks:
         quote = quotes.get(stock["code"])
         value = quote_text(quote) if quote else "시세 조회 실패"
-        lines.append(f"{label(stock)} · {value}")
-    return "\n".join(lines)
+        sections.append(f"{label(stock)}\n{value}")
+    return "\n\n".join(sections)
 
 
 def investment(data, now, count, amounts, quotes, rate=None, preview=False) -> str:
@@ -56,11 +57,15 @@ def investment(data, now, count, amounts, quotes, rate=None, preview=False) -> s
     title = "예산 미리보기" if preview else "투자 계산"
     lines = [
         f"{now.year}년 {now.month}월 {title}",
-        f"월 예산 {won(budget)} · {period} {count}회",
+        f"월 예산 {won(budget)}",
+        f"투자 주기 {period} · 이번 달 {count}회",
         f"1회 예산 {won(per_run)}",
     ]
     if rate is not None:
         lines.append(f"적용 환율 1 USD = {rate:,f}원")
+
+    if preview:
+        lines.append("저장된 월 예산은 그대로입니다.")
 
     spent = Decimal(0)
     priced_budget = Decimal(0)
@@ -71,14 +76,18 @@ def investment(data, now, count, amounts, quotes, rate=None, preview=False) -> s
         if quote is None or (quote.currency == "USD" and rate is None):
             missing += 1
             reason = "시세 조회 실패" if quote is None else "환율 조회 실패"
-            lines.append(f"배정 {won(amount)} · {reason}")
+            lines.extend([f"배정액 {won(amount)}", f"{reason} · 계산 제외"])
             continue
 
         price = quote.price if quote.currency == "KRW" else quote.price * rate
         result = purchase(amount, price)
-        lines.append(f"현재가 {quote_text(quote)} · 배정 {won(amount)}")
-        lines.append(f"매수 가능 {result.shares:,}주 · 예상 매수액 {won(result.cost)}")
-        lines.append(f"잔액 {won(result.balance)}")
+        lines.extend([
+            f"현재가 {quote_text(quote)}",
+            f"배정액 {won(amount)}",
+            f"매수 가능 {result.shares:,}주",
+            f"예상 매수액 {won(result.cost)}",
+            f"잔액 {won(result.balance)}",
+        ])
         if result.shortage:
             # 원 단위로 얼마를 더 넣어야 1주가 되는지 표시한다.
             needed = result.shortage.to_integral_value(rounding=ROUND_CEILING)
@@ -88,13 +97,17 @@ def investment(data, now, count, amounts, quotes, rate=None, preview=False) -> s
 
     lines.append("")
     if missing:
-        lines.append(f"계산 제외 {missing}종목 · 미확인 배정액 {won(per_run - priced_budget)}")
+        lines.extend([
+            f"계산 제외 · {missing}종목",
+            f"미확인 배정액 {won(per_run - priced_budget)}",
+        ])
         if not priced_budget:
             return "\n".join(lines)
-        lines.append(f"조회된 종목 기준 · 배정 {won(priced_budget)}")
+        lines.extend(["", "1회 합계 · 조회된 종목 기준", f"배정액 {won(priced_budget)}"])
     else:
         # 반복 소수로 나뉜 배정액을 합할 때 생길 수 있는 원 미만 오차를 피한다.
         priced_budget = per_run
+        lines.append("1회 합계")
     lines.extend([
         f"총 매수 예상액 {won(spent)}",
         f"총 잔액 {won(priced_budget - spent)}",
