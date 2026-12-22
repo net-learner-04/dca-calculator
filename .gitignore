@@ -5,6 +5,8 @@
 *.key
 *.p12
 *.crt
+config.json
+config.json.*
 config.local.json
 secrets/
 __pycache__/
